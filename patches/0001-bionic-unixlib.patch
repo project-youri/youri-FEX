@@ -1,0 +1,26 @@
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
+index d195357..c69e3e9 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -9,6 +9,21 @@
+ 
+ #include "FEXUnixLib.h"
+ 
++#ifdef __ANDROID__
++// Bionic has no shm_open (no /dev/shm): back the per-process stats region by a file in $TMPDIR.
++#include <cstdlib>
++static std::string ShmPath(const char* Name) {
++  const char* Dir = getenv("TMPDIR");
++  return std::string(Dir ? Dir : "/data/local/tmp") + "/" + (Name[0] == '/' ? Name + 1 : Name);
++}
++static int shm_open(const char* Name, int Flags, mode_t Mode) {
++  return open(ShmPath(Name).c_str(), Flags | O_CLOEXEC, Mode);
++}
++static int shm_unlink(const char* Name) {
++  return unlink(ShmPath(Name).c_str());
++}
++#endif
++
+ // Equivalent to C++23's std::to_underlying.
+ template<typename Enum>
+ [[nodiscard]]

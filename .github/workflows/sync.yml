@@ -1,0 +1,76 @@
+name: Sync upstream FEX and release
+
+on:
+  schedule: [{cron: '17 3 * * *'}]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild even if upstream did not change'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  LLVM_MINGW_TAG: '20261117'
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find upstream head
+        id: up
+        run: |
+          NEW=$(git ls-remote https://github.com/FEX-Emu/FEX HEAD | cut -f1)
+          OLD=$(cat UPSTREAM)
+          echo "new=$NEW" >> "$GITHUB_OUTPUT"
+          if [ "$NEW" != "$OLD" ] || [ "${{ inputs.force }}" = "true" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Host packages
+        if: steps.up.outputs.changed == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build xz-utils
+
+      - name: Android NDK
+        if: steps.up.outputs.changed == 'true'
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+
+      - name: llvm-mingw
+        if: steps.up.outputs.changed == 'true'
+        run: |
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          echo "MINGW=$(echo $RUNNER_TEMP/llvm-mingw-*/bin)" >> "$GITHUB_ENV"
+          echo "NDKBIN=${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+
+      - name: Fetch upstream, patch, build
+        if: steps.up.outputs.changed == 'true'
+        run: |
+          git clone https://github.com/FEX-Emu/FEX "$RUNNER_TEMP/fex-src"
+          git -C "$RUNNER_TEMP/fex-src" checkout "${{ steps.up.outputs.new }}"
+          git -C "$RUNNER_TEMP/fex-src" submodule update --init --depth 1 --recursive
+          FEX="$RUNNER_TEMP/fex-src" MINGW="$MINGW" NDK="$NDKBIN" OUT="$RUNNER_TEMP/fex-out" ./build.sh
+          tar -C "$RUNNER_TEMP/fex-out" -cJf fex-arm64.tar.xz pe unix
+
+      - name: Publish release and bump UPSTREAM
+        if: steps.up.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="fex-$(date +%Y%m%d)-$(echo ${{ steps.up.outputs.new }} | cut -c1-7)"
+          echo "${{ steps.up.outputs.new }}" > UPSTREAM
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Track upstream FEX ${{ steps.up.outputs.new }}" || true
+          git push origin HEAD:${{ github.ref_name }}
+          gh release create "$TAG" fex-arm64.tar.xz --title "FEX $TAG" --notes "Upstream FEX-Emu/FEX @ ${{ steps.up.outputs.new }} + youri patches"
+
+      - name: Open issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue create --title "Upstream FEX sync failed ($(date +%F))" --body "A patch no longer applies or the build broke. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
