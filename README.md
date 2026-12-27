@@ -16,3 +16,7 @@ breaks, the run fails and an issue is opened, so a human refreshes the patch. Wi
 ## Release layout
 `fex-arm64.tar.xz` → `pe/{libwow64fex.dll,libarm64ecfex.dll}` (→ `aarch64-windows`) and
 `unix/{libwow64fex.so,libarm64ecfex.so}` (→ `aarch64-unix`). The host must set `TMPDIR` (shm replaced by a file).
+
+## Patches from DroidDeck
+
+Every patch numbered 0033 and up comes from DroidDeck (tools/fex/patches, GPL-3.0). The authors are named in each patch file.
