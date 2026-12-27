@@ -1,0 +1,4 @@
+# DroidDeck's first patches are for its glibc Linux FEX and its thunks, not for the Windows DLLs built here
+000[1-57-9]-*
+00[12][0-9]-*
+003[0-2]-*

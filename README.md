@@ -9,7 +9,7 @@ This repository does **not** carry a copy of FEX. It holds only:
 - `.github/workflows/` — build + automatic upstream tracking
 
 ## Automatic updates
-`sync.yml` runs daily: it takes upstream FEX `main`, applies our patches, builds, and — if everything succeeds —
+`sync.yml` checks daily: it takes upstream FEX `main`, applies our patches, builds, and — if everything succeeds —
 bumps `UPSTREAM` and publishes a new GitHub Release (`fex-arm64.tar.xz`). If a patch no longer applies or the build
 breaks, the run fails and an issue is opened, so a human refreshes the patch. Winedroid downloads the latest release.
 
@@ -19,4 +19,4 @@ breaks, the run fails and an issue is opened, so a human refreshes the patch. Wi
 
 ## Patches from DroidDeck
 
-Every patch numbered 0033 and up comes from DroidDeck (tools/fex/patches, GPL-3.0). The authors are named in each patch file.
+Each build fetches the current patches from [DroidDeck](https://github.com/Droid-Deck/DroidDeck) (GPL-3.0; authors in the patch files) with `droiddeck.sh` and applies the Windows-side ones that fit; the release notes list them. `droiddeck.skip` names the ones left out.
