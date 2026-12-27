@@ -8,6 +8,9 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 for p in "$HERE"/patches/*.patch; do ( cd "$FEX" && git apply --check "$p" && git apply "$p" ) || { echo "patch failed: $p" >&2; exit 1; }; done
 sh "$HERE/droiddeck.sh" "$FEX" tools/fex/patches '0*.patch' "$HERE/droiddeck.skip" "${REPORT:-$OUT.droiddeck.txt}"
+for p in "$HERE"/ported/*.patch; do
+  if git -C "$FEX" apply --whitespace=nowarn "$p"; then echo "ported: ${p##*/}"; else echo "ported, did not fit: ${p##*/}"; fi >> "${REPORT:-$OUT.droiddeck.txt}"
+done
 mkdir -p "$OUT/pe" "$OUT/unix"
 export PATH="$MINGW:$PATH"
 for t in wow64:aarch64 arm64ec:arm64ec; do

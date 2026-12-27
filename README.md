@@ -20,3 +20,5 @@ breaks, the run fails and an issue is opened, so a human refreshes the patch. Wi
 ## Patches from DroidDeck
 
 Each build fetches the current patches from [DroidDeck](https://github.com/Droid-Deck/DroidDeck) (GPL-3.0; authors in the patch files) with `droiddeck.sh` and applies the Windows-side ones that fit; the release notes list them. `droiddeck.skip` names the ones left out.
+
+`ported/` holds DroidDeck patches rewritten by hand for the current source (GPL-3.0, origin named at the top of each file). They are applied after the fetched ones.

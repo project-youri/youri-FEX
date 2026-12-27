@@ -1,0 +1,452 @@
+Ported to the current source from DroidDeck (GPL-3.0), fex/patches/0044-ARM64EC-keep-translated-code-on-empty-reads-and-off-.patch.
+
+diff --git a/CodeEmitter/CodeEmitter/Buffer.h b/CodeEmitter/CodeEmitter/Buffer.h
+index 602eeb67..752ed3f6 100644
+--- a/CodeEmitter/CodeEmitter/Buffer.h
++++ b/CodeEmitter/CodeEmitter/Buffer.h
+@@ -63,7 +63,35 @@ public:
+   }
+ 
+   static void ClearICache(void* Begin, std::size_t Length) {
++#ifdef _WIN32
++    // On Windows targets __builtin___clear_cache becomes FlushInstructionCache: under Wine a system call, plus a
++    // callback into FEX's own code invalidation, for every compiled or linked block. Wine always runs us on Linux,
++    // which lets user space maintain the caches itself, as compiler-rt does there.
++    static const uint64_t CTR = [] {
++      uint64_t Value;
++      __asm__ volatile("mrs %0, ctr_el0" : "=r"(Value));
++      return Value;
++    }();
++    const uintptr_t Start = reinterpret_cast<uintptr_t>(Begin);
++    const uintptr_t End = Start + Length;
++    if (!(CTR & (1ULL << 28))) { // IDC clear: clean the data cache to the point of unification
++      const uintptr_t Line = 4ULL << ((CTR >> 16) & 0xf);
++      for (uintptr_t Addr = Start & ~(Line - 1); Addr < End; Addr += Line) {
++        __asm__ volatile("dc cvau, %0" ::"r"(Addr) : "memory");
++      }
++    }
++    __asm__ volatile("dsb ish" ::: "memory");
++    if (!(CTR & (1ULL << 29))) { // DIC clear: invalidate the instruction cache
++      const uintptr_t Line = 4ULL << (CTR & 0xf);
++      for (uintptr_t Addr = Start & ~(Line - 1); Addr < End; Addr += Line) {
++        __asm__ volatile("ic ivau, %0" ::"r"(Addr) : "memory");
++      }
++      __asm__ volatile("dsb ish" ::: "memory");
++    }
++    __asm__ volatile("isb" ::: "memory");
++#else
+     __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
++#endif
+   }
+ 
+   size_t GetCursorOffset() const {
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 01c3c399..3eb4b1ac 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -8,6 +8,7 @@ desc: Glues Frontend, OpDispatcher and IR Opts & Compilation, LookupCache, Dispa
+ $end_info$
+ */
+ 
++#include <FEXCore/Utils/DiagCounters.h>
+ #include <cstdint>
+ #ifdef ZYDIS_DISASSEMBLER
+ #include <Zydis/Zydis.h>
+@@ -353,10 +354,17 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
+ }
+ 
+ bool ContextImpl::InitCore() {
++#ifdef _WIN32
++  // Every growth of the code buffer (16, 32, 64, 128 MB) discards all translated code, which then has to be fetched,
++  // relocated and linked again block by block: seconds of stall for a large game, several times in its first
++  // minutes. Under Wine the full buffer only costs address space until code is written, so start at the maximum.
++  StartMaximalCodeBuffer();
++#else
+   if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
+     // Start with a larger code buffer to avoid resizes that would discard code
+     StartMaximalCodeBuffer();
+   }
++#endif
+ 
+   // Initialize the CPU core signal handlers & DispatcherConfig
+   Dispatcher = FEXCore::CPU::Dispatcher::Create(this);
+@@ -497,6 +505,7 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
+ 
+ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
+   FEXCORE_PROFILE_INSTANT("ClearCodeCache");
++  FEXCore::Diag::Note(FEXCore::Diag::ClearCodeCache);
+ 
+   if (NewCodeBuffer) {
+     // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
+@@ -1112,6 +1121,7 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
+   Thread->FrontendDecoder->ResetExecutableRangeCache();
+ 
+   if (Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
++    FEXCore::Diag::Note(FEXCore::Diag::ErasedRanges, Length);
+     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+ 
+     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 20b983ae..db620f00 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -11,6 +11,7 @@ desc: Main glue logic of the arm64 splatter backend
+ $end_info$
+ */
+ 
++#include <FEXCore/Utils/DiagCounters.h>
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+@@ -857,6 +858,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+ 
+ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
++  FEXCore::Diag::Note(FEXCore::Diag::CompiledBlocks);
+   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
+ 
+   const auto PrevNumAllocations = Relocations.size();
+@@ -1179,6 +1181,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ }
+ 
+ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes) {
++  FEXCore::Diag::Note(FEXCore::Diag::LoadedBlocks, HostBytes.size());
+   // we stored it aligned, better still be?
+   LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
+   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 32c2874a..7dff8a47 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -9,6 +9,7 @@
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Telemetry.h>
+ #include <FEXCore/Utils/ArchHelpers/Arm64.h>
++#include <CodeEmitter/Buffer.h>
+ 
+ #include <atomic>
+ #include <cstdint>
+@@ -120,7 +121,7 @@ static constexpr uint32_t GetRmReg(uint32_t Instr) {
+ }
+ 
+ static void ClearICache(void* Begin, std::size_t Length) {
+-  __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
++  ARMEmitter::Buffer::ClearICache(Begin, Length);
+ }
+ 
+ static __uint128_t LoadAcquire128(uint64_t Addr) {
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index c4cadf40..feaf848b 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -71,13 +71,10 @@ inline void VirtualFree(void* Ptr, size_t Size) {
+ }
+ 
+ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+-  // Zero the page-aligned region, preserving permissions.
+-  MEMORY_BASIC_INFORMATION Info;
+-  ::VirtualQuery(Ptr, &Info, sizeof(Info));
+-  ::VirtualFree(Ptr, Size, MEM_DECOMMIT);
+-  if (Recommit) {
+-    ::VirtualAlloc(Ptr, Size, MEM_COMMIT, Info.Protect);
+-  }
++  // Zero the page-aligned region, preserving permissions. Wine implements MEM_RESET as madvise(MADV_DONTNEED), so
++  // these private pages read back as zeros and their memory goes back to the system: what a decommit and recommit
++  // achieve, in one call instead of three that each take Wine's global virtual memory lock.
++  ::VirtualAlloc(Ptr, Size, MEM_RESET, PAGE_NOACCESS);
+ }
+ 
+ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
+diff --git a/FEXCore/include/FEXCore/Utils/DiagCounters.h b/FEXCore/include/FEXCore/Utils/DiagCounters.h
+new file mode 100644
+index 00000000..2bba1783
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/DiagCounters.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MIT
++// DDO Mobile: opt-in counters of code invalidations by source, cache loads, compiles and full clears, logged every 5 s.
++// Off unless DDO_FEX_DIAG is set (with FEX_SILENTLOG=0 so the summaries reach the log); disabled, Note is one branch.
++#pragma once
++#include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/fextl/fmt.h>
++#include <FEXCore/fextl/string.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++
++namespace FEXCore::Diag {
++enum Counter {
++  ReadFile,
++  ReadNull,
++  ReadData,
++  MemFree,
++  MemAlloc,
++  MemProtect,
++  Unmap,
++  FlushIC,
++  FlushICHeavy,
++  Dirty,
++  GuestRange,
++  ExecFault,
++  NonImageView,
++  RWXFault,
++  ExecFlags,
++  ErasedRanges,
++  LoadedBlocks,
++  CompiledBlocks,
++  ClearCodeCache,
++  Count
++};
++inline constexpr const char* Names[Count] = {"readfile",  "readnull",   "readdata",   "free",     "alloc",  "protect", "unmap",
++                                             "flushic",   "flushicheavy", "dirty",    "guestrange", "execfault", "nonimage", "rwxfault",
++                                             "execflags", "ERASED",     "LOADED",     "COMPILED", "CLEARALL"};
++inline const bool Enabled = [] {
++  const char* Value = getenv("DDO_FEX_DIAG");
++  return Value && Value[0] && Value[0] != '0';
++}();
++inline std::atomic<uint64_t> Calls[Count];
++inline std::atomic<uint64_t> Bytes[Count];
++inline std::atomic<int64_t> LastReport;
++
++inline void MaybeReport() {
++  const int64_t Now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  int64_t Last = LastReport.load(std::memory_order_relaxed);
++  if (Now - Last < 5000 || !LastReport.compare_exchange_strong(Last, Now)) {
++    return;
++  }
++  fextl::string Line = "[ddo-diag]";
++  for (int i = 0; i < Count; i++) {
++    const auto C = Calls[i].exchange(0, std::memory_order_relaxed);
++    const auto B = Bytes[i].exchange(0, std::memory_order_relaxed);
++    if (C) {
++      Line += fextl::fmt::format(" {}={}", Names[i], C);
++      if (B) {
++        Line += fextl::fmt::format("/{}KB", B >> 10);
++      }
++    }
++  }
++  LogMan::Msg::IFmt("{}", Line);
++}
++
++inline void Note(Counter C, uint64_t Size = 0) {
++  if (!Enabled) {
++    return;
++  }
++  Calls[C].fetch_add(1, std::memory_order_relaxed);
++  // Whole-process ranges would swamp the byte totals.
++  Bytes[C].fetch_add(Size < (uint64_t {1} << 48) ? Size : 0, std::memory_order_relaxed);
++  MaybeReport();
++}
++} // namespace FEXCore::Diag
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 1bf65e4f..5cc8094d 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -6,6 +6,7 @@ desc: Implements the ARM64EC BT module API using FEXCore
+ $end_info$
+ */
+ 
++#include <FEXCore/Utils/DiagCounters.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/Core/SignalDelegator.h>
+@@ -723,6 +724,7 @@ static bool DropStaleNoExecBlock(FEXCore::Core::InternalThreadState* Thread) {
+ 
+   const uint64_t FirstPage = Rip & FEXCore::Utils::FEX_PAGE_MASK;
+   const uint64_t LastPage = (End - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++  FEXCore::Diag::Note(FEXCore::Diag::ExecFault, LastPage - FirstPage + FEXCore::Utils::FEX_PAGE_SIZE);
+   InvalidationTracker->InvalidateAlignedInterval(FirstPage, LastPage - FirstPage + FEXCore::Utils::FEX_PAGE_SIZE, false);
+ 
+   Fault.FaultToTopAndGeneratedException = false;
+@@ -843,6 +845,7 @@ public:
+   }
+ 
+   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
++    FEXCore::Diag::Note(FEXCore::Diag::GuestRange, Length);
+     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+   }
+ 
+@@ -1267,6 +1270,7 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+     // (TYPE & MEM_RESERVE) = No need to track
+     const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
+     if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
++      FEXCore::Diag::Note(FEXCore::Diag::MemAlloc, Size);
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
+     }
+     ThreadCreationMutex.unlock();
+@@ -1282,6 +1286,7 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+     ThreadCreationMutex.lock();
+   } else {
+     if (!Status) {
++      FEXCore::Diag::Note(FEXCore::Diag::MemFree, Size);
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+     }
+     ThreadCreationMutex.unlock();
+@@ -1297,6 +1302,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+     ThreadCreationMutex.lock();
+   } else {
+     if (!Status) {
++      FEXCore::Diag::Note(FEXCore::Diag::MemProtect, Size);
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+     }
+     ThreadCreationMutex.unlock();
+@@ -1324,6 +1330,7 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
+     const uint64_t GuestSize = static_cast<uint64_t>(Size);
+ 
+     if (!HandleImageMap(GuestAddress) && IsLikelyMapViewNotification(GuestAddress, GuestSize, Prot)) {
++      FEXCore::Diag::Note(FEXCore::Diag::NonImageView, GuestSize);
+       InvalidationTracker->HandleMemoryProtectionNotification(GuestAddress, GuestSize, Prot);
+     }
+   }
+@@ -1340,6 +1347,7 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
+   if (!After) {
+     ThreadCreationMutex.lock();
+     auto [Start, Size] = InvalidationTracker->InvalidateContainingSection(reinterpret_cast<uint64_t>(Address), true);
++    FEXCore::Diag::Note(FEXCore::Diag::Unmap, Size);
+     if (Size) {
+       HandleImageUnmap(Start, Size);
+     }
+@@ -1354,6 +1362,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEXCore::Diag::Note(FEXCore::Diag::FlushICHeavy, Size);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -1363,6 +1372,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEXCore::Diag::Note(FEXCore::Diag::FlushIC, Size);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -1372,6 +1382,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  FEXCore::Diag::Note(FEXCore::Diag::Dirty, Size);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -1446,8 +1457,20 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+     return;
+   }
+ 
++  // A read that wrote nothing - a zero-length, NULL-buffer poll of a pipe or socket - must not reach
++  // InvalidateAlignedInterval, where a NULL address means the whole process: games poll like that every frame. And a
++  // read into memory that cannot hold code has nothing to invalidate, so it need not stop every other thread for it.
+   if (After && Status == STATUS_SUCCESS) {
++    if (!Address || !Size) {
++      FEXCore::Diag::Note(FEXCore::Diag::ReadNull);
++      return;
++    }
++    if (!InvalidationTracker->IntersectsExecutable(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
++      FEXCore::Diag::Note(FEXCore::Diag::ReadData, Size);
++      return;
++    }
+     std::scoped_lock Lock(ThreadCreationMutex);
++    FEXCore::Diag::Note(FEXCore::Diag::ReadFile, Size);
+     InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+   }
+ }
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 9c99b3b6..4be96123 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ 
++#include <FEXCore/Utils/DiagCounters.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+@@ -136,6 +137,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+ 
+   // Invalidate all cached code: previously-compiled blocks may contain NoExec stubs for addresses
+   // that are now executable (or reference regions whose executability just changed).
++  FEXCore::Diag::Note(FEXCore::Diag::ExecFlags);
+   InvalidateIntervalInternalLocked(0, std::numeric_limits<uint64_t>::max());
+ }
+ 
+@@ -220,6 +222,13 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+   }
+ }
+ 
++bool InvalidationTracker::IntersectsExecutable(uint64_t Address, uint64_t Size) {
++  const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
++  const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
++  std::shared_lock Lock(IntervalsLock);
++  return XIntervals.Intersect({AlignedBase, AlignedEnd});
++}
++
+ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
+   ProtectRWXIntervalsInternal(Address, Size, false);
+ }
+@@ -239,6 +248,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+     {
+       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+ 
++      FEXCore::Diag::Note(FEXCore::Diag::RWXFault, FEXCore::Utils::FEX_PAGE_SIZE);
+       InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+ 
+       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
+@@ -301,11 +311,6 @@ static FEXCore::HLE::ExecutableRangeInfo ClampToAccessible(FEXCore::HLE::Executa
+ }
+ 
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+-  MEMORY_BASIC_INFORMATION Info;
+-  if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info))) {
+-    return {};
+-  }
+-
+   // Assumes IntervalsLock is held.
+   const auto BuildResult = [this](uint64_t Address) -> FEXCore::HLE::ExecutableRangeInfo {
+     const auto XResult = XIntervals.Query(Address);
+@@ -321,12 +326,26 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
+     return {XResult.Interval.Offset, XResult.Interval.End - XResult.Interval.Offset, false};
+   };
+ 
++  FEXCore::HLE::ExecutableRangeInfo Tracked;
+   {
+     std::shared_lock Lock(IntervalsLock);
+-    const auto Result = BuildResult(Address);
+-    if (Result.Size) {
+-      return ClampToAccessible(Result, Address, Info);
+-    }
++    Tracked = BuildResult(Address);
++  }
++
++  // This runs for every block compiled and every disk cache lookup, and under Wine a VirtualQuery takes its global
++  // virtual memory lock. Only writable executable regions - where protectors unpack code and flip protections behind
++  // FEX's back - can hide inaccessible pages from the intervals, so read-only executable ranges such as image code
++  // are answered from the intervals alone.
++  if (Tracked.Size && !Tracked.Writable) {
++    return Tracked;
++  }
++
++  MEMORY_BASIC_INFORMATION Info;
++  if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info))) {
++    return {};
++  }
++  if (Tracked.Size) {
++    return ClampToAccessible(Tracked, Address, Info);
+   }
+ 
+   // The interval lists are only ever populated from allocation/protection notifications and from PE image
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index 84f153b2..e518736a 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -32,6 +32,8 @@ public:
+   };
+   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
+   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
++  // Whether the range overlaps memory FEX treats as executable: translated code can only come from there.
++  bool IntersectsExecutable(uint64_t Address, uint64_t Size);
+   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
+   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
+ 

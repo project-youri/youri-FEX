@@ -2,3 +2,11 @@
 000[1-57-9]-*
 00[12][0-9]-*
 003[0-2]-*
+# rewritten for the current source in ported/
+0042-OpcodeDispatcher-32-bit-address-size-for-MOVS-STOS-F.patch
+0044-ARM64EC-keep-translated-code-on-empty-reads-and-off-.patch
+0066-ARM64EC-Release-code-buffers-that-only-waiting-threa.patch
+# Linux-only code, not part of these DLLs
+0006-smc-alias-of-code-created-after-translation.patch
+# fixes a patch this build does not take
+0047-diskcache-store-on-windows-reads-only-decoded-extents.patch
